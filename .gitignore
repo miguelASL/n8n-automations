@@ -1,0 +1,20 @@
+# Secretos
+.env
+*.env
+!.env.example
+credentials*.json
+
+# Datos locales
+pg_data/
+n8n_data/
+*.sqlite
+*.sqlite-*
+
+# Sistema / editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+node_modules/

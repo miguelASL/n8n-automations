@@ -1,0 +1,493 @@
+{
+  "name": "02 · ETL incremental Open-Meteo → Postgres (con calidad de datos)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7 * * *"
+            }
+          ]
+        }
+      },
+      "id": "2508ec64-03e2-0ec3-3b15-893f002dae34",
+      "name": "⏰ Cada día 07:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "9eb805ec-15c6-bccb-6d23-8b148cd8e569",
+      "name": "▶️ Probar ahora (manual)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "3ece7596-e608-6658-0e7d-bbafe022bb6d",
+              "name": "email_remitente",
+              "value": "TU_EMAIL@gmail.com",
+              "type": "string"
+            },
+            {
+              "id": "b6212af3-585f-1067-0531-fa7eef1b9392",
+              "name": "email_destino",
+              "value": "TU_EMAIL@gmail.com",
+              "type": "string"
+            },
+            {
+              "id": "2c25f715-a38f-e837-5c4d-3eab54a77f9a",
+              "name": "enviar_resumen_siempre",
+              "value": false,
+              "type": "boolean"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "743c61d7-c521-fe7c-011e-bb93a8aa6228",
+      "name": "⚙️ Configuración",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- ---------- 02 · ETL clima (capa \"silver\" + control de cargas) ----------\nCREATE SCHEMA IF NOT EXISTS clima;\n\nCREATE TABLE IF NOT EXISTS clima.diario (\n    ciudad          text        NOT NULL,\n    fecha           date        NOT NULL,\n    temp_max        numeric(4,1),\n    temp_min        numeric(4,1),\n    temp_media      numeric(4,1),\n    precipitacion   numeric(6,1),\n    viento_max      numeric(5,1),\n    codigo_tiempo   smallint,\n    run_id          text        NOT NULL,          -- linaje: qué ejecución escribió la fila\n    cargado_en      timestamptz NOT NULL DEFAULT now(),\n    actualizado_en  timestamptz NOT NULL DEFAULT now(),\n    PRIMARY KEY (ciudad, fecha),                   -- clave natural => upsert idempotente\n    CONSTRAINT ck_temp CHECK (temp_max IS NULL OR temp_min IS NULL OR temp_max >= temp_min)\n);\n\nCREATE TABLE IF NOT EXISTS clima.rechazos (        -- cuarentena: filas que no pasan calidad\n    id          bigserial PRIMARY KEY,\n    run_id      text        NOT NULL,\n    registro    jsonb       NOT NULL,\n    motivo      text        NOT NULL,\n    creado_en   timestamptz NOT NULL DEFAULT now()\n);\n\nCREATE TABLE IF NOT EXISTS clima.etl_runs (        -- auditoría / observabilidad de cada carga\n    run_id          text PRIMARY KEY,\n    inicio          timestamptz NOT NULL DEFAULT now(),\n    filas_leidas    int  NOT NULL,\n    insertadas      int  NOT NULL,\n    actualizadas    int  NOT NULL,\n    sin_cambios     int  NOT NULL,\n    rechazadas      int  NOT NULL,\n    calidad_ok      boolean NOT NULL,\n    checks          jsonb   NOT NULL,\n    ventana         jsonb   NOT NULL               -- desde/hasta cargado por ciudad\n);\n",
+        "options": {}
+      },
+      "id": "b57c424b-81eb-8a81-640e-324f0634ec1b",
+      "name": "🧱 Asegurar esquema (DDL idempotente)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        480,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Watermark por ciudad. Siempre devuelve 1 fila (aunque la tabla esté vacía)\nSELECT COALESCE(json_object_agg(ciudad, ultima_fecha), '{}'::json) AS watermarks\nFROM (SELECT ciudad, MAX(fecha)::text AS ultima_fecha FROM clima.diario GROUP BY ciudad) t;\n",
+        "options": {}
+      },
+      "id": "3ceffbef-15b9-57a5-58d6-d1f5fa3e76bb",
+      "name": "📍 Leer watermark",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        720,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// =====================================================================\n//  PLANIFICAR CARGA INCREMENTAL\n//  Lee el watermark (última fecha cargada por ciudad) y decide qué rango\n//  de fechas hay que pedir a la API. Primera vez => backfill.\n//  Siempre reprocesa los últimos N días para absorber datos tardíos:\n//  como el upsert es idempotente, reprocesar no duplica nada.\n// =====================================================================\nconst CONFIG = {\n  ciudades: [\n    { ciudad: 'Málaga', lat: 36.7213, lon: -4.4214 },\n    { ciudad: 'Sevilla', lat: 37.3891, lon: -5.9845 },\n    { ciudad: 'Granada', lat: 37.1773, lon: -3.5986 },\n    { ciudad: 'Madrid', lat: 40.4168, lon: -3.7038 },\n    { ciudad: 'Barcelona', lat: 41.3874, lon: 2.1686 },\n  ],\n  diasBackfill: 90, // primera carga: últimos 90 días\n  diasReproceso: 5, // ventana de reproceso (late-arriving data)\n};\n\nconst iso = (d) => d.toISOString().slice(0, 10);\nconst sumarDias = (s, n) => { const d = new Date(s + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return iso(d); };\n// \"hoy\" en horario de Madrid, no en UTC\nconst hoy = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Madrid' }).format(new Date());\nconst hasta = sumarDias(hoy, -1); // solo días completos\n\nconst watermarks = $input.first().json.watermarks || {};\nconst runId = `etl-clima-${hoy}-${$execution.id}`;\n\nreturn CONFIG.ciudades\n  .map((c) => {\n    const wm = watermarks[c.ciudad];\n    const desde = wm ? sumarDias(wm, -(CONFIG.diasReproceso - 1)) : sumarDias(hasta, -(CONFIG.diasBackfill - 1));\n    return { json: { ...c, desde, hasta, watermark_previo: wm || null, tipo_carga: wm ? 'incremental' : 'backfill', run_id: runId } };\n  })\n  .filter((i) => i.json.desde <= i.json.hasta);\n"
+      },
+      "id": "6b512d21-33c5-4f8c-d9da-14e5a9ed4541",
+      "name": "Planificar carga incremental",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://archive-api.open-meteo.com/v1/archive",
+        "options": {
+          "timeout": 20000
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "latitude",
+              "value": "={{ $json.lat }}"
+            },
+            {
+              "name": "longitude",
+              "value": "={{ $json.lon }}"
+            },
+            {
+              "name": "start_date",
+              "value": "={{ $json.desde }}"
+            },
+            {
+              "name": "end_date",
+              "value": "={{ $json.hasta }}"
+            },
+            {
+              "name": "daily",
+              "value": "temperature_2m_max,temperature_2m_min,temperature_2m_mean,precipitation_sum,wind_speed_10m_max,weather_code"
+            },
+            {
+              "name": "timezone",
+              "value": "Europe/Madrid"
+            }
+          ]
+        }
+      },
+      "id": "ddd4aae6-9a79-4a76-efa4-bd31030c9ee3",
+      "name": "🌐 Extraer Open-Meteo (histórico)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// =====================================================================\n//  TRANSFORMAR + CALIDAD DE DATOS\n//  - Convierte el formato columnar de Open-Meteo en filas tipadas\n//  - Valida cada fila (nulos, rangos, coherencia) => válidas / cuarentena\n//  - Calcula checks de calidad del lote completo\n//  Devuelve UN item con todo el lote: un solo INSERT set-based en Postgres.\n// =====================================================================\nconst UMBRALES = { tasaRechazoMax: 0.05, tempMin: -30, tempMax: 55 };\n\nconst planes = $('Planificar carga incremental').all().map((i) => i.json);\nconst respuestas = $input.all().map((i) => i.json);\nconst runId = planes[0]?.run_id;\n\nconst filas = [], rechazadas = [], checks = [], ventana = {};\nconst fuentesKO = [], incompletas = [];\nconst num = (v) => (v === null || v === undefined || v === '' || isNaN(Number(v)) ? null : Math.round(Number(v) * 10) / 10);\nconst diasEntre = (a, b) => Math.round((new Date(b) - new Date(a)) / 86400000) + 1;\n\nrespuestas.forEach((r, i) => {\n  const plan = planes[i];\n  if (!plan) return;\n  const d = r?.daily;\n  if (r?.error || !d || !Array.isArray(d.time)) { fuentesKO.push(plan.ciudad); return; }\n  ventana[plan.ciudad] = { desde: plan.desde, hasta: plan.hasta, tipo: plan.tipo_carga };\n  const esperados = diasEntre(plan.desde, plan.hasta);\n  if (d.time.length < esperados) incompletas.push(`${plan.ciudad} (${d.time.length}/${esperados})`);\n\n  d.time.forEach((fecha, k) => {\n    const fila = {\n      ciudad: plan.ciudad, fecha,\n      temp_max: num(d.temperature_2m_max?.[k]), temp_min: num(d.temperature_2m_min?.[k]),\n      temp_media: num(d.temperature_2m_mean?.[k]), precipitacion: num(d.precipitation_sum?.[k]),\n      viento_max: num(d.wind_speed_10m_max?.[k]), codigo_tiempo: d.weather_code?.[k] ?? null,\n    };\n    let motivo = null;\n    if (fila.temp_max === null || fila.temp_min === null) motivo = 'temperatura nula';\n    else if (fila.temp_max < UMBRALES.tempMin || fila.temp_max > UMBRALES.tempMax) motivo = 'temp_max fuera de rango';\n    else if (fila.temp_max < fila.temp_min) motivo = 'temp_max < temp_min';\n    else if (fila.precipitacion !== null && fila.precipitacion < 0) motivo = 'precipitación negativa';\n    if (motivo) rechazadas.push({ registro: fila, motivo });\n    else filas.push(fila);\n  });\n});\n\n// Unicidad dentro del lote (clave natural ciudad+fecha)\nconst claves = new Set(); let duplicados = 0;\nconst filasUnicas = filas.filter((f) => { const k = f.ciudad + '|' + f.fecha; if (claves.has(k)) { duplicados++; return false; } claves.add(k); return true; });\n\nconst leidas = filas.length + rechazadas.length;\nconst tasaRechazo = leidas ? rechazadas.length / leidas : 0;\nconst add = (id, dimension, ok, valor, umbral, detalle) => checks.push({ id, dimension, ok, valor, umbral, detalle });\nadd('fuentes_disponibles', 'disponibilidad', fuentesKO.length === 0, planes.length - fuentesKO.length, `${planes.length} ciudades`, fuentesKO.length ? 'Fallaron: ' + fuentesKO.join(', ') : 'Todas las ciudades respondieron');\nadd('completitud_dias', 'completitud', incompletas.length === 0, incompletas.length, '0 ciudades incompletas', incompletas.join(', ') || 'Todos los días esperados recibidos');\nadd('tasa_rechazo', 'validez', tasaRechazo <= UMBRALES.tasaRechazoMax, Math.round(tasaRechazo * 1000) / 10, `≤ ${UMBRALES.tasaRechazoMax * 100}%`, `${rechazadas.length} de ${leidas} filas a cuarentena`);\nadd('unicidad_lote', 'unicidad', duplicados === 0, duplicados, '0 duplicados', 'Clave natural (ciudad, fecha)');\nadd('volumen_minimo', 'volumen', filasUnicas.length > 0, filasUnicas.length, '> 0 filas', 'Filas válidas a cargar');\n\nreturn [{ json: {\n  run_id: runId, filas: filasUnicas, rechazadas, checks, ventana,\n  filas_leidas: leidas, calidad_ok: checks.every((c) => c.ok),\n} }];\n"
+      },
+      "id": "73993583-a6b3-4bcf-ae61-b14e63e7e92e",
+      "name": "Transformar + validar calidad",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- =====================================================================\n--  CARGA ATÓMICA EN UNA SOLA SENTENCIA (CTEs con escritura)\n--  1) upsert idempotente de filas válidas (solo actualiza si algo cambió)\n--  2) filas rechazadas a cuarentena\n--  3) registro de auditoría de la ejecución\n--  Todo ocurre en la misma transacción: o se escribe todo, o nada.\n-- =====================================================================\nWITH datos AS (\n    SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(\n        ciudad text, fecha date, temp_max numeric, temp_min numeric, temp_media numeric,\n        precipitacion numeric, viento_max numeric, codigo_tiempo smallint)\n),\nupsert AS (\n    INSERT INTO clima.diario AS d\n        (ciudad, fecha, temp_max, temp_min, temp_media, precipitacion, viento_max, codigo_tiempo, run_id)\n    SELECT ciudad, fecha, temp_max, temp_min, temp_media, precipitacion, viento_max, codigo_tiempo, $2\n    FROM datos\n    ON CONFLICT (ciudad, fecha) DO UPDATE SET\n        temp_max = EXCLUDED.temp_max, temp_min = EXCLUDED.temp_min, temp_media = EXCLUDED.temp_media,\n        precipitacion = EXCLUDED.precipitacion, viento_max = EXCLUDED.viento_max,\n        codigo_tiempo = EXCLUDED.codigo_tiempo, run_id = EXCLUDED.run_id, actualizado_en = now()\n    WHERE (d.temp_max, d.temp_min, d.temp_media, d.precipitacion, d.viento_max, d.codigo_tiempo)\n          IS DISTINCT FROM\n          (EXCLUDED.temp_max, EXCLUDED.temp_min, EXCLUDED.temp_media, EXCLUDED.precipitacion, EXCLUDED.viento_max, EXCLUDED.codigo_tiempo)\n    RETURNING (xmax = 0) AS insertada          -- truco de Postgres: xmax=0 => INSERT, si no => UPDATE\n),\ncuarentena AS (\n    INSERT INTO clima.rechazos (run_id, registro, motivo)\n    SELECT $2, r -> 'registro', r ->> 'motivo' FROM jsonb_array_elements($3::jsonb) AS r\n    RETURNING 1\n),\nauditoria AS (\n    INSERT INTO clima.etl_runs (run_id, filas_leidas, insertadas, actualizadas, sin_cambios, rechazadas, calidad_ok, checks, ventana)\n    SELECT $2, $7::int,\n           (SELECT count(*) FROM upsert WHERE insertada),\n           (SELECT count(*) FROM upsert WHERE NOT insertada),\n           (SELECT count(*) FROM datos) - (SELECT count(*) FROM upsert),\n           (SELECT count(*) FROM cuarentena),\n           $4::boolean, $5::jsonb, $6::jsonb\n    ON CONFLICT (run_id) DO NOTHING\n    RETURNING *\n)\nSELECT * FROM auditoria;\n",
+        "options": {
+          "queryReplacement": "={{ [ JSON.stringify($json.filas), $json.run_id, JSON.stringify($json.rechazadas), $json.calidad_ok, JSON.stringify($json.checks), JSON.stringify($json.ventana), $json.filas_leidas ] }}"
+        }
+      },
+      "id": "5f0f4d85-fcc2-8f2d-cd23-5be4095d1d24",
+      "name": "💾 Upsert idempotente + cuarentena + auditoría",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0f5650e2-90ad-9d76-f1da-775bf6ab8051",
+              "leftValue": "={{ $json.calidad_ok !== true || $('⚙️ Configuración').first().json.enviar_resumen_siempre }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "0f5650e2-90ad-9d76-f1da-775bf6ab8051",
+      "name": "¿Fallo de calidad o resumen activado?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1920,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Construye el email (alerta si falla la calidad, resumen si todo OK)\nconst run = $input.first().json;\nconst checks = typeof run.checks === 'string' ? JSON.parse(run.checks) : run.checks || [];\nconst ventana = typeof run.ventana === 'string' ? JSON.parse(run.ventana) : run.ventana || {};\nconst esc = (s) => String(s ?? '').replace(/[&<>\"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' }[c]));\nconst ok = run.calidad_ok === true || run.calidad_ok === 'true';\nconst color = ok ? '#16a34a' : '#dc2626';\n\nconst filasChecks = checks.map((c) => `<tr>\n  <td style=\"padding:6px 8px;border-bottom:1px solid #e5e7eb\">${c.ok ? '✅' : '❌'} <b>${esc(c.id)}</b><br><span style=\"color:#6b7280;font-size:12px\">${esc(c.dimension)}</span></td>\n  <td style=\"padding:6px 8px;border-bottom:1px solid #e5e7eb;text-align:right\">${esc(c.valor)}</td>\n  <td style=\"padding:6px 8px;border-bottom:1px solid #e5e7eb;color:#6b7280\">${esc(c.umbral)}</td>\n  <td style=\"padding:6px 8px;border-bottom:1px solid #e5e7eb;font-size:12px\">${esc(c.detalle)}</td></tr>`).join('');\nconst filasVentana = Object.entries(ventana).map(([c, v]) => `<li>${esc(c)}: ${v.desde} → ${v.hasta} (${v.tipo})</li>`).join('');\nconst kpi = (t, v) => `<td style=\"padding:10px;text-align:center;background:#f9fafb;border-radius:8px\"><div style=\"font-size:22px;font-weight:700\">${v}</div><div style=\"font-size:12px;color:#6b7280\">${t}</div></td>`;\n\nconst html = `<div style=\"font-family:Arial,sans-serif;max-width:680px;margin:auto;color:#111827\">\n<div style=\"background:${color};color:#fff;padding:16px 20px;border-radius:10px 10px 0 0\">\n  <div style=\"font-size:20px;font-weight:700\">${ok ? '✅ ETL clima completado' : '🚨 ETL clima: fallo de calidad de datos'}</div>\n  <div style=\"font-size:13px;opacity:.9\">Run ${esc(run.run_id)}</div></div>\n<div style=\"border:1px solid #e5e7eb;border-top:0;padding:20px;border-radius:0 0 10px 10px\">\n<table width=\"100%\" cellspacing=\"6\"><tr>${kpi('leídas', run.filas_leidas)}${kpi('insertadas', run.insertadas)}${kpi('actualizadas', run.actualizadas)}${kpi('sin cambios', run.sin_cambios)}${kpi('cuarentena', run.rechazadas)}</tr></table>\n<h3 style=\"margin:18px 0 6px\">Checks de calidad</h3>\n<table width=\"100%\" cellspacing=\"0\" style=\"font-size:13px;border-collapse:collapse\">\n<tr style=\"background:#f3f4f6\"><th align=\"left\" style=\"padding:6px 8px\">Check</th><th align=\"right\" style=\"padding:6px 8px\">Valor</th><th align=\"left\" style=\"padding:6px 8px\">Umbral</th><th align=\"left\" style=\"padding:6px 8px\">Detalle</th></tr>${filasChecks}</table>\n<h3 style=\"margin:18px 0 6px\">Ventana cargada</h3><ul style=\"font-size:13px;margin:0\">${filasVentana}</ul>\n${ok ? '' : '<p style=\"background:#fef2f2;padding:10px;border-radius:6px;font-size:13px\">Revisa <code>clima.rechazos</code> y <code>clima.etl_runs</code>: <code>SELECT * FROM clima.rechazos WHERE run_id = \\'' + esc(run.run_id) + '\\';</code></p>'}\n<p style=\"font-size:11px;color:#9ca3af;margin-top:20px\">n8n · ETL Open-Meteo → Postgres · upsert idempotente + watermark incremental</p>\n</div></div>`;\n\nreturn [{ json: { asunto: ok ? `✅ ETL clima OK · ${run.insertadas} nuevas, ${run.actualizadas} actualizadas` : `🚨 ETL clima: fallo de calidad (${checks.filter((c) => !c.ok).length} check${checks.filter((c) => !c.ok).length === 1 ? \"\" : \"s\"} KO)`, html } }];\n"
+      },
+      "id": "faacedfd-bd58-f24d-75ad-480d7422c847",
+      "name": "Construir email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $('⚙️ Configuración').first().json.email_remitente }}",
+        "toEmail": "={{ $('⚙️ Configuración').first().json.email_destino }}",
+        "subject": "={{ $json.asunto }}",
+        "emailFormat": "html",
+        "html": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "1e6a1181-be6e-2d93-3ad4-eea2ca3e1302",
+      "name": "✉️ Enviar alerta (SMTP Gmail)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        2400,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## ⚙️ 0. Disparo y configuración\nSe ejecuta cada día a las 07:00 (Europe/Madrid) o a mano.\n\n⚠️ En **⚙️ Configuración** cambia `TU_EMAIL@gmail.com`.\n\n`enviar_resumen_siempre = true` → recibes un resumen también cuando todo va bien.",
+        "height": 600,
+        "width": 520,
+        "color": 7
+      },
+      "id": "00bd680c-8472-8fbc-761b-c3c3425a6a1c",
+      "name": "Nota 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 🧱 1. Esquema + watermark\n- **DDL idempotente** (`CREATE … IF NOT EXISTS`): el flujo es autocontenido.\n- **Watermark**: última fecha cargada por ciudad. Si no hay → *backfill* de 90 días.\n- Reprocesa siempre los **últimos 5 días** (datos tardíos/corregidos).",
+        "height": 600,
+        "width": 720,
+        "color": 5
+      },
+      "id": "7bfcc717-1b50-838f-4e20-70b519737917",
+      "name": "Nota 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 🌐 2. Extract\nUna petición por ciudad a la API histórica de Open-Meteo (gratis, sin API key).\n3 reintentos. Si una ciudad falla, **las demás se cargan igual** y el check de disponibilidad lo marca.",
+        "height": 600,
+        "width": 260,
+        "color": 6
+      },
+      "id": "0e924ee7-fa6e-92a6-b15a-895b68558ebb",
+      "name": "Nota 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1160,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 🧪 3. Transform + Data Quality\nFormato columnar → filas tipadas.\nValidación por fila → válidas / **cuarentena**.\nChecks del lote: disponibilidad, completitud, validez, unicidad, volumen.",
+        "height": 600,
+        "width": 260,
+        "color": 4
+      },
+      "id": "fe32fa0a-9852-8e52-58ed-a3460420e418",
+      "name": "Nota 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1400,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 💾 4. Load atómico\nUna sola sentencia SQL con CTEs:\n**upsert** `ON CONFLICT` (solo actualiza si cambia algo) + **cuarentena** + **auditoría** en `clima.etl_runs`.\nRe-ejecutar = 0 duplicados.",
+        "height": 600,
+        "width": 260,
+        "color": 3
+      },
+      "id": "f0e59e50-d3a8-1b11-cffd-06224cc50e9a",
+      "name": "Nota 5",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1640,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 🚨 5. Alertas\nSi falla algún check → email con el detalle.\nSi el flujo **rompe** (API caída, BD caída) → lo captura el **Gestor global de errores** (workflow 10).\n\n⚠️ Credencial **SMTP** en el nodo de email y **Postgres** en los nodos 🧱📍💾.",
+        "height": 600,
+        "width": 680,
+        "color": 2
+      },
+      "id": "de5f44fc-3773-fefb-621c-87f77acfde5c",
+      "name": "Nota 6",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1880,
+        -60
+      ]
+    }
+  ],
+  "connections": {
+    "⏰ Cada día 07:00": {
+      "main": [
+        [
+          {
+            "node": "⚙️ Configuración",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "▶️ Probar ahora (manual)": {
+      "main": [
+        [
+          {
+            "node": "⚙️ Configuración",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "⚙️ Configuración": {
+      "main": [
+        [
+          {
+            "node": "🧱 Asegurar esquema (DDL idempotente)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🧱 Asegurar esquema (DDL idempotente)": {
+      "main": [
+        [
+          {
+            "node": "📍 Leer watermark",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "📍 Leer watermark": {
+      "main": [
+        [
+          {
+            "node": "Planificar carga incremental",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Planificar carga incremental": {
+      "main": [
+        [
+          {
+            "node": "🌐 Extraer Open-Meteo (histórico)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "🌐 Extraer Open-Meteo (histórico)": {
+      "main": [
+        [
+          {
+            "node": "Transformar + validar calidad",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transformar + validar calidad": {
+      "main": [
+        [
+          {
+            "node": "💾 Upsert idempotente + cuarentena + auditoría",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "💾 Upsert idempotente + cuarentena + auditoría": {
+      "main": [
+        [
+          {
+            "node": "¿Fallo de calidad o resumen activado?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Fallo de calidad o resumen activado?": {
+      "main": [
+        [
+          {
+            "node": "Construir email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Construir email": {
+      "main": [
+        [
+          {
+            "node": "✉️ Enviar alerta (SMTP Gmail)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Madrid",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "description": "ETL diario incremental de clima de 5 ciudades españolas a Postgres, con watermark, upsert idempotente, cuarentena, auditoría y alertas de calidad."
+  },
+  "tags": []
+}
