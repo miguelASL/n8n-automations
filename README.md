@@ -38,7 +38,6 @@ flowchart LR
   L -.-> R[(clima.diario / clima.rechazos / clima.etl_runs)]
 ```
 
-Modelo de datos (ver [`sql/clima.sql`](../../sql/clima.sql)):
 
 ```mermaid
 erDiagram
@@ -110,18 +109,6 @@ Probado el **28 de noviembre de 2026** en un n8n autoalojado (Docker en Windows)
 **Datos en** `clima.diario`**:** las 5 ciudades están cargadas. En Málaga el histórico empieza el **2026-08-30** (por ejemplo, `temp_max = 29.9`). Consulta hecha desde la extensión PostgreSQL de Cursor contra el Postgres local.
 
 Eso es la **idempotencia** en la práctica: puedes lanzar el flujo las veces que quieras y no se duplica ni una fila.
-
-### Capturas reales
-
-Evidencia de la prueba local (28 nov 2026). Están en [`capturas/`](../../capturas/).
-
-| Captura | Archivo |
-|---|---|
-| Email OK | ![email OK](../../capturas/email-ok.png) |
-| `clima.etl_runs` | ![etl_runs](../../capturas/etl-runs.png) |
-| Lienzo n8n | ![flujo](../../capturas/flujo.png) |
-
-La imagen `ejemplo-alerta.png` de arriba es un ejemplo de **alerta de calidad** (cuando algo falla), no el email de OK.
 
 ## Cómo probarlo
 
