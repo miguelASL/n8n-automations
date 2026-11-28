@@ -1,4 +1,4 @@
-# 02 · 🏗️ ETL incremental Open-Meteo → Postgres con calidad de datos
+# 🏗️ ETL incremental Open-Meteo → Postgres con calidad de datos
 
 > **Estado:** ✅ probado de principio a fin en local (n8n + Postgres 17 en Docker). Primera carga: **450 filas**. Re-ejecuciones: **0 insertadas, 25 sin cambios**, sin duplicar.
 > **Nivel:** Avanzado · **Credenciales:** Postgres + SMTP · **Coste:** 0 €
