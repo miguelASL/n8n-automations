@@ -1,14 +1,14 @@
-# 🏗️ ETL incremental Open-Meteo → Postgres con calidad de datos
+# 02 · 🏗️ ETL incremental Open-Meteo → Postgres con calidad de datos
 
-> **Estado:** ✅ probado de principio a fin en local (n8n + Postgres 17 en Docker). Primera carga: **450 filas**. Re-ejecuciones: **0 insertadas, 25 sin cambios**, sin duplicar.
+> **Estado:** ✅ probado de principio a fin en local (n8n + Postgres 17 en Docker). Primera carga: **450 filas**. Re-ejecuciones: **0 insertadas, 25 sin cambios**, sin duplicar.  
 > **Nivel:** Avanzado · **Credenciales:** Postgres + SMTP · **Coste:** 0 €
 
-![Alerta de calidad](ejemplo-alerta.png)
-
 ## El problema
+
 La mayoría de ejemplos de ETL en n8n son «HTTP → Google Sheets». En un entorno real un pipeline tiene que poder **relanzarse sin duplicar**, cargar **solo lo nuevo**, aguantar que **una fuente falle**, apartar los **datos malos** y dejar **trazabilidad** de cada ejecución.
 
 ## El valor
+
 Pipeline diario que carga el clima histórico de 5 ciudades (Málaga, Sevilla, Granada, Madrid y Barcelona) en Postgres con patrones de Data Engineering de producción:
 
 | Patrón | Cómo se implementa |
@@ -25,6 +25,7 @@ Pipeline diario que carga el clima histórico de 5 ciudades (Málaga, Sevilla, G
 | **DDL idempotente** | El flujo crea su esquema (`CREATE … IF NOT EXISTS`): es autocontenido. |
 
 ## Arquitectura
+
 ```mermaid
 flowchart LR
   T[⏰ 07:00 / ▶️] --> C[⚙️ Config] --> D[🧱 DDL idempotente] --> W[📍 Watermark por ciudad]
@@ -38,6 +39,7 @@ flowchart LR
 ```
 
 Modelo de datos (ver [`sql/clima.sql`](../../sql/clima.sql)):
+
 ```mermaid
 erDiagram
   ETL_RUNS ||--o{ DIARIO : "run_id"
@@ -68,9 +70,11 @@ erDiagram
 ```
 
 ## Nodos usados
+
 Schedule/Manual Trigger · Set · Postgres (Execute Query con parámetros `$1…$7`) · Code ×3 · HTTP Request (reintentos) · IF · Send Email (SMTP).
 
 ## Puesta en marcha
+
 1. Levanta Postgres con el [`docker-compose.yml`](../../docker-compose.yml) del repo (crea las tablas solo).
 2. En n8n crea la credencial **Postgres**: host `postgres`, puerto `5432`, base de datos `datos`, usuario/contraseña los del `.env`. Asígnala a los nodos 🧱 📍 💾.
 3. Asigna la credencial **SMTP** al nodo ✉️ y cambia `TU_EMAIL@gmail.com` en **⚙️ Configuración**.
@@ -103,26 +107,24 @@ Probado el **28 de noviembre de 2026** en un n8n autoalojado (Docker en Windows)
 | `unicidad_lote` | 0 duplicados |
 | `volumen_minimo` | 25 filas (ventana de reproceso de 5 días) |
 
-**Datos en `clima.diario`:** las 5 ciudades están cargadas. En Málaga el histórico empieza el **2026-08-30** (por ejemplo, `temp_max = 29.9`). Consulta hecha desde la extensión PostgreSQL de Cursor contra el Postgres local.
+**Datos en** `clima.diario`**:** las 5 ciudades están cargadas. En Málaga el histórico empieza el **2026-08-30** (por ejemplo, `temp_max = 29.9`). Consulta hecha desde la extensión PostgreSQL de Cursor contra el Postgres local.
 
 Eso es la **idempotencia** en la práctica: puedes lanzar el flujo las veces que quieras y no se duplica ni una fila.
 
-### Tus capturas
+### Capturas reales
 
-Esta carpeta no incluye capturas del ordenador donde se ha probado (emails, consultas o el lienzo). Si quieres añadirlas al repo, suéltalas en [`capturas/`](../../capturas/) con estos nombres:
+Evidencia de la prueba local (28 nov 2026). Están en [`capturas/`](../../capturas/).
 
-- `capturas/email-ok.png` — el email `✅ ETL clima OK`.
-- `capturas/etl-runs.png` — el resultado de `SELECT … FROM clima.etl_runs`.
-- `capturas/lienzo.png` — el flujo en n8n, con las notas adhesivas visibles.
-- `capturas/diario-malaga.png` — (opcional) filas de Málaga en `clima.diario`.
-
-Luego: `git add capturas/ && git commit -m "docs: capturas reales del ETL 02" && git push`.
+| Captura | Archivo |
+|---|---|
+| Email OK | ![email OK](../../capturas/email-ok.png) |
+| `clima.etl_runs` | ![etl_runs](../../capturas/etl-runs.png) |
+| Lienzo n8n | ![flujo](../../capturas/flujo.png) |
 
 La imagen `ejemplo-alerta.png` de arriba es un ejemplo de **alerta de calidad** (cuando algo falla), no el email de OK.
 
 ## Cómo probarlo
 
-## Cómo probarlo
 ```sql
 -- 1ª ejecución: 450 insertadas. Siguientes: 0 insertadas, 25 sin cambios (idempotente)
 SELECT run_id, filas_leidas, insertadas, actualizadas, sin_cambios, rechazadas, calidad_ok
@@ -130,11 +132,14 @@ FROM clima.etl_runs ORDER BY inicio DESC;
 
 SELECT ciudad, count(*), min(fecha), max(fecha) FROM clima.diario GROUP BY ciudad;
 ```
+
 Para ver la alerta: pon `enviar_resumen_siempre = true`, o cambia la latitud de una ciudad a `999` en `CONFIG` (la API la rechaza y el check de disponibilidad falla).
 
 ## Qué debería notar un recruiter
+
 Idempotencia real, watermark, reproceso de datos tardíos, carga atómica set-based, cuarentena, auditoría con linaje y data quality, todo orquestado con n8n y SQL limpio y comentado. Son los mismos conceptos que en Airflow/dbt/Databricks, aplicados con herramientas gratuitas.
 
 ## Limitaciones y siguientes pasos
+
 - La API de archivo de Open-Meteo rellena los últimos días con datos de modelo que pueden corregirse; la ventana de reproceso lo absorbe.
 - Siguiente paso natural: capa *gold* con vistas agregadas (`clima.mensual`) y un dashboard de **Power BI** conectado al puerto 5432.
